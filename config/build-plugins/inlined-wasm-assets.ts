@@ -8,6 +8,11 @@ const INLINED_ATOB_RE = /\batob\(\s*(['"`])([A-Za-z0-9+/=]+)\1\s*\)/
 const EXPORT_DEFAULT_BASE64_RE = /\bexport\s+default\s+(['"`])([A-Za-z0-9+/=]+)\1/
 const PIERRE_HIGHLIGHTER_SUFFIX = '/@pierre/highlights/dist/highlighter.js'
 const PIERRE_WASM_BYTES_FN_RE = /\bfunction wasmBytes\(\s*([A-Za-z_$][\w$]*)\s*\)\s*\{/
+const PIERRE_INDEX_SUFFIX = '/@pierre/highlights/dist/index.js'
+const PIERRE_INDEX_INIT_LAZY_RE =
+  /\binitLazy\(\(\)\s*=>\s*new WebAssembly\.Module\(wasmBytes\(([A-Za-z_$][\w$]*)\)\)\);?/
+const PIERRE_EMITTER_COMPILE_RE =
+  /import\((['"])\.\/emitter\.wasm\.mjs\1\)\.then\(\(\{\s*default:\s*([A-Za-z_$][\w$]*)\s*\}\)\s*=>\s*WebAssembly\.compile\(wasmBytes\(\2\)\)\)/
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d])
 
 type InlinedWasmTarget = {
@@ -17,7 +22,7 @@ type InlinedWasmTarget = {
   devUrlPath: string
   resolvePath: () => string
   extract: (source: string) => Buffer
-  buildLoader: (wasmUrlExpression: string) => string
+  buildLoader: (wasmUrlExpression: string, topLevelAwait: boolean) => string
 }
 
 const require = createRequire(import.meta.url)
@@ -64,9 +69,37 @@ export function transformPierreHighlighterWasmBytes(code: string): string {
     )
   }
   const param = match[1]
+  const emitter = PIERRE_EMITTER_COMPILE_RE.exec(code)
+  if (!emitter) {
+    throw new Error(
+      '[inlined-wasm-assets] could not find the emitter.wasm.mjs import in @pierre/highlights/dist/highlighter.js'
+    )
+  }
+  const bytes = emitter[2]
+  return code
+    .replace(
+      PIERRE_WASM_BYTES_FN_RE,
+      `function wasmBytes(${param}) { if (${param} instanceof Uint8Array) return ${param};`
+    )
+    .replace(
+      PIERRE_EMITTER_COMPILE_RE,
+      // The emitter loader exports a promise: top-level await would split the renderer boot graph.
+      `import(${emitter[1]}./emitter.wasm.mjs${emitter[1]}).then(async ({ default: ${bytes} }) => WebAssembly.compile(wasmBytes(await ${bytes})))`
+    )
+}
+
+/** Arms the lazy module once the promise-exported bytes arrive, so index.js needs no top-level await. */
+export function transformPierreIndexDeferredInit(code: string): string {
+  const match = PIERRE_INDEX_INIT_LAZY_RE.exec(code)
+  if (!match) {
+    throw new Error(
+      '[inlined-wasm-assets] could not find initLazy() in @pierre/highlights/dist/index.js'
+    )
+  }
+  const bytes = match[1]
   return code.replace(
-    PIERRE_WASM_BYTES_FN_RE,
-    `function wasmBytes(${param}) { if (${param} instanceof Uint8Array) return ${param};`
+    PIERRE_INDEX_INIT_LAZY_RE,
+    `void ${bytes}.then((bytes) => initLazy(() => new WebAssembly.Module(bytes)), (error) => console.error('[pierre-highlights] WASM load failed', error));`
   )
 }
 
@@ -84,6 +117,21 @@ const getWasmInstance = async (info) =>
   WebAssembly.instantiate(await wasmBinaryPromise, info).then((wasm) => wasm.instance.exports);
 
 export { getWasmInstance as default, getWasmInstance, wasmBinaryPromise };
+`
+}
+
+function buildUint8ArrayPromiseLoaderModule(wasmUrlExpression: string, label: string): string {
+  return `const wasmUrl = ${wasmUrlExpression};
+const wasmBytes = fetch(wasmUrl)
+  .then((response) => {
+    if (!response.ok) {
+      throw new Error(\`Failed to load ${label} WASM (\${response.status})\`);
+    }
+    return response.arrayBuffer();
+  })
+  .then((buffer) => new Uint8Array(buffer));
+
+export default wasmBytes;
 `
 }
 
@@ -123,8 +171,10 @@ const INLINED_WASM_TARGETS: readonly InlinedWasmTarget[] = [
     devUrlPath: '/@orca-pierre-highlights.wasm',
     resolvePath: () => resolvePierreHighlightsDistFile('highlights.wasm.mjs'),
     extract: (source) => extractBase64WasmExportBytes(source, 'pierre-highlights-wasm-asset'),
-    buildLoader: (wasmUrlExpression) =>
-      buildUint8ArrayLoaderModule(wasmUrlExpression, 'Pierre Highlights')
+    buildLoader: (wasmUrlExpression, topLevelAwait) =>
+      topLevelAwait
+        ? buildUint8ArrayLoaderModule(wasmUrlExpression, 'Pierre Highlights')
+        : buildUint8ArrayPromiseLoaderModule(wasmUrlExpression, 'Pierre Highlights')
   },
   {
     id: 'pierre-highlights-emitter',
@@ -134,7 +184,7 @@ const INLINED_WASM_TARGETS: readonly InlinedWasmTarget[] = [
     resolvePath: () => resolvePierreHighlightsDistFile('emitter.wasm.mjs'),
     extract: (source) => extractBase64WasmExportBytes(source, 'pierre-highlights-emitter-asset'),
     buildLoader: (wasmUrlExpression) =>
-      buildUint8ArrayLoaderModule(wasmUrlExpression, 'Pierre Highlights emitter')
+      buildUint8ArrayPromiseLoaderModule(wasmUrlExpression, 'Pierre Highlights emitter')
   }
 ]
 
@@ -143,7 +193,10 @@ const TARGETS_BY_DEV_PATH = new Map(
 )
 
 // Emits inlined Shiki and @pierre/highlights WASM blobs as real .wasm assets instead of large base64 JS strings (avoids Defender ObfusScript.A!ml).
-export function createInlinedWasmAssetsPlugin(): Plugin {
+// Rolldown turns off common-chunk merging for the whole bundle when any module uses top-level await,
+// so the renderer gets promise loaders; worker bundles keep bytes ready before their first message.
+export function createInlinedWasmAssetsPlugin(options: { topLevelAwait?: boolean } = {}): Plugin {
+  const topLevelAwait = options.topLevelAwait === true
   let command: 'build' | 'serve' = 'build'
   const cachedWasmBytes = new Map<string, Buffer>()
 
@@ -193,7 +246,8 @@ export function createInlinedWasmAssetsPlugin(): Plugin {
       const wasmBytes = loadWasmBytes(target, filePath)
       if (command === 'serve') {
         return target.buildLoader(
-          `new URL(${JSON.stringify(target.devUrlPath)}, self.location.href).href`
+          `new URL(${JSON.stringify(target.devUrlPath)}, self.location.href).href`,
+          topLevelAwait
         )
       }
       const refId = this.emitFile({
@@ -201,16 +255,17 @@ export function createInlinedWasmAssetsPlugin(): Plugin {
         name: target.assetName,
         source: wasmBytes
       })
-      return target.buildLoader(`import.meta.ROLLUP_FILE_URL_${refId}`)
+      return target.buildLoader(`import.meta.ROLLUP_FILE_URL_${refId}`, topLevelAwait)
     },
     transform(code, id) {
-      if (!normalizeModuleId(id).endsWith(PIERRE_HIGHLIGHTER_SUFFIX)) {
-        return null
+      const normalizedId = normalizeModuleId(id)
+      if (normalizedId.endsWith(PIERRE_HIGHLIGHTER_SUFFIX)) {
+        return { code: transformPierreHighlighterWasmBytes(code), map: null }
       }
-      return {
-        code: transformPierreHighlighterWasmBytes(code),
-        map: null
+      if (!topLevelAwait && normalizedId.endsWith(PIERRE_INDEX_SUFFIX)) {
+        return { code: transformPierreIndexDeferredInit(code), map: null }
       }
+      return null
     }
   }
 }

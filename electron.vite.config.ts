@@ -283,7 +283,7 @@ export const electronViteConfig: UserConfig = {
     ],
     worker: {
       format: 'es',
-      plugins: () => [createInlinedWasmAssetsPlugin()],
+      plugins: () => [createInlinedWasmAssetsPlugin({ topLevelAwait: true })],
       rollupOptions: {
         output: { charset: 'ascii' }
       }
